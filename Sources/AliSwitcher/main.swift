@@ -51,6 +51,27 @@ enum Timing {
     static let clipboardWait: TimeInterval = 0.15
     /// Delay before restoring clipboard after paste.
     static let clipboardRestore: TimeInterval = 0.4
+    /// Delay after the last Backspace before reading the field back to check
+    /// that the characters are really gone (the app needs time to apply them).
+    static let eraseCheckDelay: TimeInterval = 0.06
+}
+
+/// How many Backspaces never reached the field.
+///
+/// `before` is the caret offset read before erasing, `after` what we read back,
+/// `deleted` how many Backspaces we sent. Zero means the field is erased as
+/// asked. `nil` for `after` (Accessibility unavailable) means "cannot check".
+///
+/// Field history 2026-12-15: in Spotlight the first Backspace is dropped while
+/// the field rebuilds its input context after a layout switch — after 3
+/// backspaces the field still held its first letter, so the converted text was
+/// typed after that letter («vмзт» instead of «мзт»).
+func missingBackspaces(before: Int, after: Int?, deleted: Int) -> Int {
+    guard let after else { return 0 }
+    let expected = max(0, before - deleted)
+    // Never re-send more than we sent: a field that reports a longer text is
+    // a slow field, not a missed-key field — erasing more would eat real text.
+    return min(max(0, after - expected), deleted)
 }
 
 /// Computes an adaptive isReplacing timeout based on the conversion size.
@@ -498,7 +519,7 @@ final class Switcher {
 
         DispatchQueue.main.asyncAfter(deadline: .now() + Timing.autoConvertDelay) { [weak self] in
             guard let self else { return }
-            KeyEvents.backspace(count: decision.deleteCount) { [weak self] in
+            self.eraseVerified(count: decision.deleteCount) { [weak self] in
                 guard let self else { return }
                 KeyEvents.type(fullConvertedText, toRussian: toRussian) { [weak self] in
                     guard let self else { return }
@@ -551,7 +572,7 @@ final class Switcher {
 
         DispatchQueue.main.asyncAfter(deadline: .now() + Timing.layoutSwitchDelay) { [weak self] in
             guard let self else { return }
-            KeyEvents.backspace(count: info.backspaceCount) { [weak self] in
+            self.eraseVerified(count: info.backspaceCount) { [weak self] in
                 guard let self else { return }
                 KeyEvents.type(info.original, toRussian: info.undoToRussian) { [weak self] in
                     guard let self else { return }
@@ -801,7 +822,7 @@ final class Switcher {
         DispatchQueue.main.asyncAfter(deadline: .now() + Timing.autoConvertDelay) { [weak self] in
             guard let self else { return }
             guard self.state.generation == gen else { return }  // stale — abort
-            KeyEvents.backspace(count: deleteCount) { [weak self] in
+            self.eraseVerified(count: deleteCount) { [weak self] in
                 guard let self else { return }
                 log("deleted \(deleteCount), typing «\(text)»")
                 KeyEvents.type(text, toRussian: toRussian) { [weak self] in
@@ -820,6 +841,60 @@ final class Switcher {
         }
     }
 
+    /// Erases `count` characters before the caret and checks through
+    /// Accessibility that they are really gone, re-sending what is missing.
+    ///
+    /// Why: Spotlight and other system fields drop the first Backspace while
+    /// the field rebuilds its input context after a layout switch. A longer
+    /// delay before the first Backspace only makes it rarer (PR #26), so the
+    /// result is checked and repeated instead. Without Accessibility the check
+    /// is skipped and the behaviour is exactly as before.
+    private func eraseVerified(count: Int, completion: @escaping () -> Void) {
+        let before = caretOffset()
+        KeyEvents.backspace(count: count) { [weak self] in
+            guard let self else { return }
+            self.finishErase(before: before, deleted: count, attempt: 0, confirmed: false, completion: completion)
+        }
+    }
+
+    /// Caret offset (UTF-16) in the focused field, if Accessibility works.
+    private func caretOffset() -> Int? {
+        guard let element = Accessibility.focusedElement(),
+              let range = Accessibility.selectedRange(element) else { return nil }
+        return Int(range.location) + Int(range.length)
+    }
+
+    /// Reads the caret back after erasing and re-sends the missing Backspaces.
+    /// The first mismatch is read a second time: a slow app may simply not have
+    /// applied the keys yet, and erasing on a false alarm would eat real text.
+    /// Bounded by `SwitcherState.maxEraseRetries` so a stubborn field cannot
+    /// keep the conversion (and the keyboard) blocked.
+    private func finishErase(before: Int?, deleted: Int, attempt: Int, confirmed: Bool, completion: @escaping () -> Void) {
+        guard let before, attempt < SwitcherState.maxEraseRetries else {
+            completion()
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Timing.eraseCheckDelay) { [weak self] in
+            guard let self else { return }
+            let missing = missingBackspaces(before: before, after: self.caretOffset(), deleted: deleted)
+            guard missing > 0 else {
+                completion()
+                return
+            }
+            guard confirmed else {
+                self.finishErase(before: before, deleted: deleted, attempt: attempt,
+                                 confirmed: true, completion: completion)
+                return
+            }
+            log(.warn, "erase: \(missing) of \(deleted) chars stayed in the field — re-sending \(missing) backspace(s)")
+            KeyEvents.backspace(count: missing) { [weak self] in
+                guard let self else { return }
+                self.finishErase(before: before, deleted: deleted, attempt: attempt + 1,
+                                 confirmed: false, completion: completion)
+            }
+        }
+    }
+
     /// Erases deleteCount chars via Backspace, then pastes text via clipboard.
     /// Used when the converted text has mixed scripts (Cyrillic + Latin)
     /// and can't be typed in a single layout.
@@ -830,7 +905,7 @@ final class Switcher {
         state.isReplacing = true; state.isReplacingSince = CFAbsoluteTimeGetCurrent()
         let gen = state.generation  // BUG #4/#5: capture for async callback validation
         let saved = Clipboard.snapshot()
-        KeyEvents.backspace(count: deleteCount) { [weak self] in
+        eraseVerified(count: deleteCount) { [weak self] in
             guard let self else { return }
             log("deleted \(deleteCount), pasting «\(text)» via clipboard")
             Clipboard.copy(text)

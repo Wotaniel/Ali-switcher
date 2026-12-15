@@ -15,6 +15,7 @@ enum SelfTests {
         testAutoSwitcherEdgeCases()
         testIntegrationAutoConvert()
         testAllCapsConversion()
+        testEraseVerification()
 
         print("")
         print("— Result —")
@@ -1245,5 +1246,37 @@ enum SelfTests {
         // Restore state
         AutoSwitcher.enWords = savedEN46
         AutoSwitcher.ruWords = savedRU46
+    }
+
+    // MARK: - Erase verification (Spotlight drops the first Backspace)
+
+    /// Field history 2026-12-15: in Spotlight a layout switch makes the field
+    /// drop the first Backspace, so after erasing 3 characters one stayed and
+    /// the converted text was typed after it («vмзт» instead of «мзт»).
+    /// `missingBackspaces` decides how many to re-send.
+    static func testEraseVerification() {
+        print("— Erase verification (field kept characters) —")
+
+        // Everything erased — nothing to re-send.
+        check("erase: field empty → 0", missingBackspaces(before: 3, after: 0, deleted: 3) == 0)
+        check("erase: caret 0 of empty field → 0", missingBackspaces(before: 0, after: 0, deleted: 0) == 0)
+
+        // Field history: 3 sent, the first one lost — caret left at 1.
+        check("erase: first Backspace lost → 1", missingBackspaces(before: 3, after: 1, deleted: 3) == 1)
+        check("erase: two lost → 2", missingBackspaces(before: 5, after: 2, deleted: 5) == 2)
+
+        // Text after the caret is not touched: caret moved by exactly `deleted`.
+        check("erase: text after caret → 0", missingBackspaces(before: 10, after: 7, deleted: 3) == 0)
+        check("erase: text after caret, one lost → 1", missingBackspaces(before: 10, after: 8, deleted: 3) == 1)
+
+        // Accessibility unavailable — cannot check, behave as before.
+        check("erase: no Accessibility → 0", missingBackspaces(before: 3, after: nil, deleted: 3) == 0)
+
+        // Field shorter than asked (never erase below zero).
+        check("erase: field shorter than deleteCount → 0", missingBackspaces(before: 1, after: 0, deleted: 5) == 0)
+
+        // A field that still reports MORE characters than we asked to erase is
+        // a slow field, not a missed-key field: never re-send more than asked.
+        check("erase: never more than deleted", missingBackspaces(before: 2, after: 5, deleted: 2) == 2)
     }
 }

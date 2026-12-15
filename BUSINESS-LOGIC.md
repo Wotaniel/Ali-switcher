@@ -341,9 +341,10 @@ isBoundary(ch) = boundaries.contains(ch) || ch.isWhitespace
 
 5) пауза 20 мс (Timing.autoConvertDelay)            ← дать раскладке примениться
 
-6) KeyEvents.backspace(count: plan.deleteCount):    ← по 8 мс на клавишу
-       deleteCount = originalText.count             ← БЕЗ сепаратора: он физически
-                                                       ещё не в поле
+6) eraseVerified(count: plan.deleteCount):          ← по 8 мс на клавишу,
+       deleteCount = originalText.count                затем проверка по
+                                                       Accessibility (§14.7)
+       (БЕЗ сепаратора: он физически ещё не в поле)
    затем KeyEvents.type(fullConvertedText, toRussian):  ← конверт + сепаратор
        (внутри type() сначала пауза 50 мс на применение раскладки, потом по 10 мс
         на символ; сепаратор переигрывается последним символом — иначе он
@@ -710,9 +711,9 @@ PR #33 убрал его: в ретро встроенное слово в об�
        deleteCount: info.backspaceCount, textLength: original.count)
    isReplacing = true; gen захвачен; typedBuffer = ""
 4) пауза 50 мс (Timing.layoutSwitchDelay)
-5) backspace(backspaceCount) → type(original, undoToRussian)
+5) eraseVerified(backspaceCount) → type(original, undoToRussian)
    (backspaceCount = длина конверта+сепаратор, откат возвращает оригинал+сепаратор,
-    набор идёт в прежней раскладке)
+    набор идёт в прежней раскладке; стирание с проверкой — §14.7)
 6) completion: isReplacing = false; busy = false (безусловно);
    ЕСЛИ generation == gen: replayPendingKeystrokes()
 ```
@@ -738,7 +739,9 @@ PR #33 убрал его: в ретро встроенное слово в об�
                                                      (Spotlight и системные поля);
                                                      протухший колбэк (ген не совпал)
                                                      → тихий выход
-5) backspace(deleteCount) — по 8 мс на клавишу
+5) eraseVerified(deleteCount) — backspace по 8 мс на клавишу, затем проверка
+   по Accessibility (см. §14.7): Spotlight при смене раскладки перестраивает
+   поле и глотает ПЕРВЫЙ Backspace — недостающие досылаются
 6) журнал: «deleted N, typing «…»»
    type(text):
    - пауза 50 мс (Timing.layoutSwitchDelay) — дать раскладке примениться
@@ -758,7 +761,8 @@ PR #33 убрал его: в ретро встроенное слово в об�
 1) guard !isReplacing → busy = false, ВЫХОД
 2) адаптивный таймаут (§14.4); isReplacing = true; gen захвачен;
    snapshot буфера обмена
-3) backspace(deleteCount) → журнал → Clipboard.copy(text) → KeyEvents.paste()
+3) eraseVerified(deleteCount) → журнал → Clipboard.copy(text) → KeyEvents.paste()
+   (стирание с проверкой по Accessibility, §14.7)
 4) пауза 400 мс → Clipboard.restore(saved)
 5) isReplacing = false; busy = false (безусловно)
 6) ЕСЛИ generation == gen: typedBuffer = text,
@@ -816,6 +820,33 @@ Backspace-ы (`pendingBackspaces`). Переигранное попадает и
 toggle(): текущая (по ID) russian/belarusian/ukrainian → в английскую, иначе
 в русскую.
 ```
+
+### 14.7. `eraseVerified` — проверка стирания (поле глотает первый Backspace)
+
+Инцидент 15.12.2026: в Spotlight после двойного Shift оставалась первая буква
+на русском. Замер по журналу показал, что дело не в конвертации: после
+`deleted 3` в поле оставался один символ («1 chars, tail=«v»»), и конверт
+дописывался после него («vмзт» вместо «мзт»). Spotlight при смене раскладки
+перестраивает поле и теряет ПЕРВЫЙ Backspace; пауза 20 мс (PR #26) это
+только делает реже.
+
+```
+1) caret до стирания = Accessibility.selectedRange (location + length);
+   нет Accessibility → недоступно, стираем как раньше (без проверки)
+2) backspace(count)
+3) пауза 60 мс (Timing.eraseCheckDelay) → кандидат missing =
+       min(max(0, caretПосле − (caretДо − count)), count)
+       кламп по count: поле, которое отдаёт БОЛЬШЕ символов, — медленное
+       поле, а не потеря клавиш; стирать там лишнее нельзя
+4) missing > 0 → перечитать ещё раз через 60 мс (первый замер мог застать
+   приложение до применения клавиш); совпало → досылаем missing Backspace
+5) повтор до SwitcherState.maxEraseRetries = 3, затем completion
+```
+
+Стоит во всех четырёх путях: `replaceByDeleting`, `replaceByClipboard`,
+`tryAutoConvert` (§12), `undoAutoConvert` (§13). Чистая часть —
+`missingBackspaces(before:after:deleted:)`, покрыта тестами
+(SelfTests: `testEraseVerification`).
 
 ---
 

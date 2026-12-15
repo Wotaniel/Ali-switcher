@@ -99,6 +99,13 @@ killall AliSwitcher; open /Applications/AliSwitcher.app   # Restart
 - Every async callback captures `gen` at start, checks `state.generation == gen` before modifying state
 - Stale callbacks become no-ops — prevents race conditions when timeout fires mid-conversion
 
+### Erase verification (`eraseVerified`) — every conversion path
+- **Field history 2026-12-15:** in Spotlight the first double-Shift conversion left the first letter in Cyrillic («vмзт» instead of «мзт»). Measured with a temporary field log: after `deleted 3` the field still held `1 char` — Spotlight drops the **first Backspace** while it rebuilds the input context after a layout switch. The 20 ms pause before Backspace (PR #26) only makes it rarer.
+- All four erase steps (`replaceByDeleting`, `replaceByClipboard`, `tryAutoConvert`, `undoAutoConvert`) go through `Switcher.eraseVerified(count:)`: read the caret via Accessibility before erasing, read it back 60 ms after, re-send the missing Backspaces (max `SwitcherState.maxEraseRetries = 3`).
+- A first mismatch is read a second time before re-sending — a slow app that has not applied the keys yet must not lose real text.
+- `missingBackspaces(before:after:deleted:)` is clamped by `deleted`: a field reporting *more* characters is slow, not lossy.
+- No Accessibility → the check is skipped, behaviour is exactly as before. Never call `KeyEvents.backspace` directly for a conversion.
+
 ### Two independent word lists
 
 Direction is **implicit in the word's script** (alphabet). Two simple `Set<String>` — no struct, no pairs, no flags, no dictionary concept.
@@ -152,6 +159,7 @@ Direction is **implicit in the word's script** (alphabet). Two simple `Set<Strin
 
 ## What NOT to do
 
+- Don't send Backspaces for a conversion directly — use `eraseVerified(count:)` (Spotlight drops the first Backspace, see below)
 - Don't add text polishing (е→ё, em-dashes, smart quotes) — this is a **layout** switcher
 - Don't add app exclusion lists — edge-case detection handles code context instead
 - Don't forget to rebuild DMG after code changes

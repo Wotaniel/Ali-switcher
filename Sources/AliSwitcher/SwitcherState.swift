@@ -45,6 +45,12 @@ final class SwitcherState {
     static let minIsReplacingTimeout: CFTimeInterval = 1.5
     var isReplacingTimeout: CFTimeInterval = minIsReplacingTimeout
 
+    /// How many times the erase step may be repeated when the field did not
+    /// lose the characters (Spotlight drops the first Backspace, see
+    /// `missingBackspaces`). Bounded so a stubborn field cannot hold the
+    /// conversion and the keyboard forever.
+    static let maxEraseRetries = 3
+
     /// Generation token for async callback invalidation (BUG #4/#5 fix).
     /// Incremented on every invalidation event (timeout force-reset, .reset
     /// during isReplacing). Every async callback captures the generation at
